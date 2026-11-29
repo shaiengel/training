@@ -194,12 +194,12 @@ The model stopped early while speech remained and faster-whisper trusted it. Thi
 
 - **Verified with the fix on** (before the prompt limit existed): the 255s junction was recovered (next window at 255.12s). The 473.8s junction was also recovered, but that window ended `collapsed`, so `word_timestamps=True` alone recovers it and it is not evidence for the fix.
 - **Side effect found:** on the last window (1053.10s to 1074.66s) the model closed at 1074.44s, `seek` moved back, 0.22s of silence was decoded again, and the model hallucinated "תודה רבה." four times. A guard keeps the original behavior on the last window (`segment_size < nb_max_frames`). The guard was added after that run and has not been re-run.
-- **Cost:** a window that ends in real silence is decoded again from the last word. `vad_filter=True` removes most of that.
-- Not applied to `engines/faster_whisper_engine.py` or the transcriber service.
+- **Cost:** a window that ends in real silence is decoded again from the last word. `vad_filter=True` would remove most of that, but VAD drops speech (see "Evaluation on the portal eval set").
+- Ported to `engines/faster_whisper_engine.py` on 2026-11-25 (see below). Not applied to the transcriber service.
 
 Current state of `run_whisper.py`: `compression_ratio_threshold=2.6`. `word_timestamps` is on only with `--show-words`, so by default the seek fix has no effect and `collapsed` windows jump a full window, as upstream. `apply_faster_whisper_fixes` turns on the 128-token previous-text cap and the seek fix by default. Options on the command line:
 
-- `--max-previous-tokens N` (default 128, `0` keeps faster-whisper's 223)
+- `--max-previous-tokens N` (default 220 since 2026-11-25, was 128. `0` keeps faster-whisper's 223)
 - `--no-seek-fix`
 - `--log-windows` (off by default, see below)
 - `--show-words`: print every word with its start, end and probability. Turns on `word_timestamps`, which hides the loss of `collapsed` windows.
@@ -209,6 +209,50 @@ Current state of `run_whisper.py`: `compression_ratio_threshold=2.6`. `word_time
 Segment timestamps are always printed.
 
 VAD is commented out.
+
+## Previous-text cap: why 220
+
+The decoder has 448 positions. The prompt is `<|startofprev|>` + previous text + `<|startoftranscript|><|he|><|transcribe|>`, so it is `max_previous_tokens + 4` tokens. The output budget is `min(224, 448 - prompt)`.
+
+| `max_previous_tokens` | prompt | output budget |
+|---|---|---|
+| 223 (faster-whisper default) | 227 | 221 |
+| 220 | 224 | 224 |
+| 128 | 132 | 224 |
+
+Any value from 0 to 220 gives the full 224. 220 keeps the most previous text that still allows it, and it is closest to training (prefixes mean 180, p90 218). The cap gains only 3 output tokens over the default. 128 was chosen when the budget was believed to be `448 - prompt`.
+
+`hotwords` are added to every window's prompt on top of the previous text, so with H hotword tokens use `max_previous_tokens = 220 - H` to keep 224. `initial_prompt` is the start of the previous-text history, so it shares the 220 and is pushed out after one or two windows of dense speech.
+
+## Evaluation on the portal eval set (2026-11-25)
+
+`engines/faster_whisper_engine.py` now has the seek fix and the previous-text cap (`max_previous_tokens=220`, `fix_seek=True`, both overridable through `create_app`). Model `whisper-ivrit-talmud-large-v3-turbo-ct2`, 11 long files (13 to 64 minutes) from `portal-evaluation-dataset/eval.csv`, beam size 5. The baseline is the committed engine: no VAD, no `word_timestamps`, threshold 2.4.
+
+| Run | VAD | word_timestamps | threshold | cap | seek fix | total WER | errors | 158936 deletions |
+|---|---|---|---|---|---|---|---|---|
+| baseline | off | off | 2.4 | none | off | 0.0845 | 4227 | 330 |
+| fixed | on | on | 2.6 | 220 | on | 0.0949 | 4746 | 966 |
+| fixed1 | on | on | 2.4 | 220 | on | 0.0952 | 4764 | 949 |
+| fixed2 | on | on | 2.4 | 220 | off | (5 files) | | 958 |
+| no VAD, 2.4 | off | on | 2.4 | 220 | on | 0.0839 | 4196 | 331 |
+| no VAD, 2.6 | off | on | 2.6 | 220 | on | 0.0805 | 4025 | 313 |
+| final | off | on | 2.8 | 220 | on | **0.0798** | **3993** | 309 |
+
+Note: the baseline CSV is `eval_csv_portal-whisper-turbo-v3-20000-ct2.csv`; that the same checkpoint was loaded was not confirmed.
+
+### VAD drops speech
+
+With VAD on, 158936 lost about 620 more words than the baseline, whatever the threshold or seek fix. Aligning the output with the reference showed 11 missing stretches of 15 to 37 words (5 to 15s each) between 8% and 56% of the file, against one in the baseline. Silero VAD removed audio it classified as non-speech, and that audio was never transcribed. Turning VAD off brought deletions back to 313.
+
+The earlier note "VAD did not fix the missing text" holds, but VAD also causes missing text of its own. Keep it off for evaluation.
+
+### Seek fix and threshold without VAD
+
+Against the baseline, errors fell 4.8% (4227 to 4025) and deletions from 796 to 714. 33626 went from 110 errors to 54. Eight files improved; 304989, 310660 and UCULS2K8od0 got slightly worse (+12, +6, +3 errors), within run-to-run noise.
+
+Most of that gain comes from the threshold. At 2.4 (seek fix on, no VAD) errors are 4196, only 31 fewer than the baseline, though 33626 still drops from 110 to 47. Raising the threshold to 2.6 brings errors to 4025: 9 of 11 files improve (158936 from 1224 to 1141), and the run is about twice as fast because fewer windows fall back to higher temperatures. At 2.8 errors are 3993, 32 fewer than 2.6: 6 files improve, 2 are unchanged, 3 get slightly worse (+1 to +10). The difference is small, but 2.8 is also about 15% faster (1576s against about 1850s). Use 2.8.
+
+One run per configuration.
 
 ## Logging in `run_whisper.py`
 
@@ -265,7 +309,7 @@ Conclusions:
 
 - `without_timestamps=True`: cuts the audio into hard 30s blocks and loses words at each boundary. The sampled training data has no `<|notimestamps|>` examples. Keep it `False`.
 - `condition_on_previous_text=False`: made the problem disappear on a 2-minute crop. The explanation given then (the output gets the full 448 positions) is wrong, since the cap is 224 with any prompt. On the full file with the talmud model it did not remove the problem: 4 `collapsed` windows, mostly 3 timestamps per window.
-- VAD: did not fix the missing text, because the speech is continuous.
+- VAD: did not fix the missing text, because the speech is continuous. It also drops 5 to 15s stretches of speech (see "Evaluation on the portal eval set"), so keep it off.
 - A different tokenizer or `vocabulary.json`: would not help and would break the model.
 
 ## transformers pipeline comparison (earlier notes, not re-checked)
@@ -281,17 +325,19 @@ On the full file, transformers lost no text, but it has repeated clauses inside 
 ## Current conclusion
 
 1. Raise the compression threshold to 2.8 or disable it. Required in every faster-whisper path.
-2. CTranslate2 caps each window's output at `min(224, 448 - prompt)` tokens. Dense Hebrew windows are cut off at that limit. Capping the previous text at 128 tokens raises the cap only from 221 to 224.
+2. CTranslate2 caps each window's output at `min(224, 448 - prompt)` tokens. Dense Hebrew windows are cut off at that limit. Capping the previous text at 220 tokens (or less) raises the cap only from 221 to 224.
 3. Audio is lost when a window is cut off with no two timestamps in a row to restart from. In the beam-5 run all 6 lossy windows were `collapsed` at 224 tokens. The 612.58s "early close" was probably a cut at the cap too.
 4. With `word_timestamps=True`, only `single` windows lose audio. `collapsed` and `open` windows are recovered. The seek fix recovered the 255s junction. The last-window guard is untested.
-5. The model writes a boundary only at pauses of about 0.3s or more, because the dataset builder's 0.3s merge removed every other boundary from the labels. In continuous speech this leaves windows with no boundary. This is the root cause; the change is in `create_dataset_segment_merge_change.md`.
+5. VAD (`vad_filter=True`) drops 5 to 15s stretches of speech. Keep it off. Without VAD, threshold 2.8 with the seek fix and the 220 cap cuts errors on the portal eval set by 5.5%; most of that is the threshold.
+6. The model writes a boundary only at pauses of about 0.3s or more, because the dataset builder's 0.3s merge removed every other boundary from the labels. In continuous speech this leaves windows with no boundary. This is the root cause; the change is in `create_dataset_segment_merge_change.md`.
 
 ## Next steps
 
-- Rerun `33626.mp3` with `--log-windows` and the defaults (seek fix on, 128-token cap). Check that the 612.58s, 255s and 473.8s junctions are recovered and the "תודה רבה" loop at the end is gone.
+- Rerun `33626.mp3` with `--log-windows` and the defaults (seek fix on, 220-token cap). Check that the 612.58s, 255s and 473.8s junctions are recovered and the "תודה רבה" loop at the end is gone.
 - Done: the fine-tuned model reproduces the training style on 80 eval samples (5.8 boundaries per window against 6.4 in the labels).
 - Optional direct test of the pause dependency: insert about 0.6s of silence at a few sentence ends in the 198.20s window and check whether boundaries appear exactly there.
 - Change the merge in the dataset builder (`create_dataset_segment_merge_change.md`), rebuild, retrain, and rerun `33626.mp3` with `--log-windows`.
 - `limit_previous_tokens` values matter little now that the cap is known to be 224.
-- Port the fix, the prompt limit and the threshold to `engines/faster_whisper_engine.py` and the transcriber service.
+- Done for `engines/faster_whisper_engine.py` (seek fix, 220 cap, VAD off). Still to do: the transcriber service, which also needs VAD checked.
+- Done: without VAD, threshold 2.8 (3993 errors) is slightly better than 2.6 (4025) and clearly better than 2.4 (4196). The engine uses 2.8.
 - Look into the glued words.
