@@ -360,7 +360,7 @@ def transcribe_faster_whisper(model, filename, window_log=None):
         filename,
         language="he",
         # condition_on_previous_text=True,
-        vad_filter=True,
+        # vad_filter=True,
         word_timestamps=True,  # required by fix_window_seek
         compression_ratio_threshold=2.6,
         # clip_timestamps="226.88,300"
@@ -402,7 +402,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--max-previous-tokens",
         type=int,
-        default=128,
+        default=220,
         help="faster-whisper: max previous-text tokens in the prompt, leaves room for the output. 0 keeps the default 223.",
     )
     parser.add_argument(
@@ -433,4 +433,4 @@ if __name__ == "__main__":
     print(f"Transcribing {args.file}...")
     text = transcribe_fn(args.file)
     print(text)
-    open("x.txt", "w").write(text)
+    open("x.txt", "w", encoding="utf-8").write(text)
