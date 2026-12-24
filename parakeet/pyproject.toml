@@ -1,0 +1,28 @@
+[project]
+name = "parakeet-training"
+version = "0.1.0"
+description = "Parakeet TDT (NeMo) fine-tuning, for a Linux GPU machine"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "nemo_toolkit[asr]",
+    "torch==2.10.0",
+    "torchaudio==2.10.0",
+    "datasets<4.0.0",
+    "librosa",
+    "soundfile",
+    "huggingface_hub",
+    "wandb",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
