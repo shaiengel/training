@@ -66,9 +66,9 @@ def main():
     parser.add_argument("--splits", nargs="+", default=["train", "test"])
     parser.add_argument("--num_proc", type=int, default=os.cpu_count())
     parser.add_argument(
-        "--keep_empty_text",
+        "--drop_empty_text",
         action="store_true",
-        help="Keep samples with empty text (silence samples). Dropped by default.",
+        help="Drop samples with empty text (silence samples). Kept by default.",
     )
     args = parser.parse_args()
 
@@ -76,7 +76,7 @@ def main():
 
     for split in args.splits:
         split_ds = ds[split].cast_column("audio", Audio(decode=False))
-        if not args.keep_empty_text:
+        if args.drop_empty_text:
             before = len(split_ds)
             split_ds = split_ds.filter(lambda t: t.strip() != "", input_columns="text", num_proc=args.num_proc)
             print(f"[{split}] dropped {before - len(split_ds)} samples with empty text")
